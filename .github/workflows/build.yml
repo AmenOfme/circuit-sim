@@ -1,6 +1,11 @@
 name: Build CircuitLab APK
 
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -14,108 +19,211 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android NDK
+      - name: Set up Android NDK r29
+        id: ndk
         uses: nttld/setup-ndk@v1
         with:
           ndk-version: r29
+          # Gradle resolves ndkVersion through the SDK; without this link
+          # AGP cannot find NDK 29.0.14206865.
+          link-to-sdk: true
+
+      - name: Ensure Android SDK CMake 3.22.1
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          # build.gradle pins CMake 3.22.1, which is not preinstalled on the
+          # current ubuntu-latest image (it ships 3.31.5 / 4.1.2).
+          ( set +o pipefail; yes | "$SDKMANAGER" "cmake;3.22.1" >/dev/null )
+          test -d "$ANDROID_HOME/cmake/3.22.1"
 
       - name: Fetch deps
         run: bash scripts/fetch-deps.sh
 
-      - name: Build ngspice for Android
+      - name: Build libngspice.so for Android arm64
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          set -e
-          NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
+          set -euo pipefail
+
+          ROOT="$GITHUB_WORKSPACE"
+          SRC="$ROOT/third_party/ngspice-47"
+          BUILD="$SRC/build-android"
+
+          NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
+            echo "ERROR: Android NDK not found (ANDROID_NDK_HOME/ANDROID_NDK_ROOT)" >&2
+            exit 1
+          fi
           NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           TARGET="aarch64-linux-android26"
 
-          cd "$GITHUB_WORKSPACE/third_party/ngspice-47"
+          CC="$NDK_BIN/${TARGET}-clang"
+          CXX="$NDK_BIN/${TARGET}-clang++"
+          AR="$NDK_BIN/llvm-ar"
+          RANLIB="$NDK_BIN/llvm-ranlib"
+          STRIP="$NDK_BIN/llvm-strip"
+          NM="$NDK_BIN/llvm-nm"
+          OBJDUMP="$NDK_BIN/llvm-objdump"
+          READELF="$NDK_BIN/llvm-readelf"
 
-          # 1. 宿主机原生编译 cmpp
-          rm -rf build-native
-          mkdir -p build-native
-          cd build-native
-          CC=gcc CXX=g++ ../configure --enable-xspice --disable-debug --without-x --with-readline=no
-          make -C src/xspice/cmpp -j$(nproc)
-          cd ..
+          for tool in "$CC" "$CXX" "$AR" "$RANLIB" "$STRIP" "$NM" "$OBJDUMP" "$READELF"; do
+            test -x "$tool" || { echo "ERROR: missing NDK tool: $tool" >&2; exit 1; }
+          done
 
-          # 2. 核心修复：修补 icarus_shim.c，移除 pthread_once 调用
-          echo "-- Patching icarus_shim.c to avoid pthread_once NDK conflict --"
+          cd "$SRC"
+
+          # ------------------------------------------------------------------
+          # Source fixes, applied to the Makefile inputs BEFORE configure so
+          # that configure/config.status cannot undo them.
+          #
+          # 1. Build only libngspice. The Icarus Verilog (ivlng/ivlng.vpi) and
+          #    GHDL (ghdl) helper modules are standalone add-ons, not part of
+          #    libngspice.so. They require libvvp / libghdl and are irrelevant
+          #    to this app. Removing verilog and vhdl from SUBDIRS also removes
+          #    the icarus_shim.c build that is currently stopping the job.
+          # 2. ngspice hardcodes -lstdc++, but the NDK has no libstdc++.
+          #    libngspice's C core does not need C++ at all.
+          # ------------------------------------------------------------------
           python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path("src/xspice/verilog/icarus_shim.c")
-          text = p.read_text()
-          if "pthread_once" in text:
-              # 用简单直接调用替换 pthread_once 逻辑
-              text = text.replace("pthread_once(&", "/* patched */ (")
-              # 修正可能产生的多余参数，直接改为调用初始化函数
-              lines = []
-              for line in text.splitlines():
-                  if "/* patched */ (" in line:
-                      # 简单 heuristic：提取初始化函数名并直接调用
-                      import re
-                      m = re.search(r'/\* patched \*/ \(([^,]+),\s*([^)]+)\)', line)
-                      if m:
-                          line = m.group(2).strip() + "();"
-                  lines.append(line)
-              text = "\n".join(lines)
-              p.write_text(text)
-              print("PATCHED icarus_shim.c")
-          else:
-              print("No pthread_once found, skip patch")
+          from pathlib import Path
+
+          old_subdirs = "SUBDIRS = mif cm enh evt idn cmpp icm verilog vhdl"
+          new_subdirs = "SUBDIRS = mif cm enh evt idn cmpp icm"
+          for name in ("src/xspice/Makefile.am", "src/xspice/Makefile.in"):
+              p = Path(name)
+              text = p.read_text(encoding="utf-8")
+              if old_subdirs in text:
+                  p.write_text(text.replace(old_subdirs, new_subdirs), encoding="utf-8")
+              assert new_subdirs in p.read_text(encoding="utf-8"), name
+
+          for name in ("src/Makefile.am", "src/Makefile.in"):
+              p = Path(name)
+              text = p.read_text(encoding="utf-8")
+              if " -lstdc++" in text:
+                  p.write_text(text.replace(" -lstdc++", ""), encoding="utf-8")
+              assert "-lstdc++" not in p.read_text(encoding="utf-8"), name
+
+          print("Source patches applied: xspice without verilog/vhdl, no -lstdc++")
           PY
 
-          # 3. Android 交叉编译环境
-          export CC="$NDK_BIN/${TARGET}-clang"
-          export CXX="$NDK_BIN/${TARGET}-clang++"
-          export AR="$NDK_BIN/llvm-ar"
-          export RANLIB="$NDK_BIN/llvm-ranlib"
-          export STRIP="$NDK_BIN/llvm-strip"
-          export SYSROOT="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          # bionic already provides pthreads. configure still insists on
+          # -lpthread, so give it an empty archive to satisfy link tests.
+          FAKE_PTHREAD="$ROOT/fake-pthread"
+          rm -rf "$FAKE_PTHREAD"
+          mkdir -p "$FAKE_PTHREAD"
+          "$AR" rcs "$FAKE_PTHREAD/libpthread.a"
 
-          mkdir -p "$GITHUB_WORKSPACE/fake-pthread"
-          "$AR" rcs "$GITHUB_WORKSPACE/fake-pthread/libpthread.a"
+          # The build-host code-model preprocessor (cmpp) must run on x86_64,
+          # while the rest of ngspice is cross-compiled with CC.
+          CFLAGS="-O2 -fPIC -pthread -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=builtin-declaration-mismatch"
+          CPPFLAGS="-D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H"
+          LDFLAGS="-L$FAKE_PTHREAD -Wl,-z,max-page-size=16384"
 
-          rm -rf build-android
-          mkdir -p build-android
-          cd build-android
+          rm -rf "$BUILD"
+          mkdir -p "$BUILD"
+          cd "$BUILD"
 
-          ../configure \
-            --build=x86_64-pc-linux-gnu \
-            --host=aarch64-linux-android \
-            --with-ngshared \
-            --enable-xspice \
-            --disable-openmp \
-            --disable-osdi \
-            --without-x \
-            --disable-debug \
-            CC="$CC" \
-            CFLAGS="-O2 -fPIC -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H -pthread" \
-            CPPFLAGS="-I$SYSROOT/usr/include -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H" \
-            LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" \
+          env \
+            CC="$CC" CXX="$CXX" \
+            AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
+            NM="$NM" OBJDUMP="$OBJDUMP" READELF="$READELF" \
+            CFLAGS="$CFLAGS" CPPFLAGS="$CPPFLAGS" LDFLAGS="$LDFLAGS" \
+            CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-O2" LDFLAGS_FOR_BUILD="" \
             ac_cv_lib_pthread_pthread_create=yes \
             ac_cv_func_pthread_create=yes \
+            ac_cv_func_pthread_once=yes \
             ac_cv_header_pthread_h=yes \
-            ac_cv_func_pthread_once=no
+            "$SRC/configure" \
+              --build=x86_64-pc-linux-gnu \
+              --host=aarch64-linux-android \
+              --with-ngshared \
+              --disable-static \
+              --enable-xspice \
+              --disable-openmp \
+              --disable-osdi \
+              --disable-klu \
+              --without-x \
+              --with-readline=no \
+              --with-editline=no \
+              --with-fftw3=no \
+              --disable-debug \
+              --disable-dependency-tracking \
+              --disable-maintainer-mode
 
-          # 4. 用宿主机编译好的 cmpp 覆盖
-          make -C src/xspice/cmpp LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" -j$(nproc) || true
-          cp -f ../build-native/src/xspice/cmpp/cmpp src/xspice/cmpp/cmpp
-          touch -d "next hour" src/xspice/cmpp/cmpp
+          # configure must have generated a SUBDIRS list without verilog/vhdl.
+          grep -Eq '^SUBDIRS = mif cm enh evt idn cmpp icm[[:space:]]*$' \
+            "$BUILD/src/xspice/Makefile"
+          grep -Eq '^CMPP = .*src/xspice/cmpp/build/cmpp' \
+            "$BUILD/src/xspice/Makefile"
 
-          # 5. 编译 libngspice.so
-          make -j$(nproc)
+          # Remove flags that only work on a glibc desktop toolchain.
+          # This also protects against configure having injected -lpthread via
+          # LIBS; bionic's pthread symbols live in libc.
+          while IFS= read -r -d '' makefile; do
+            sed -i -e 's/-lpthread//g' -e 's/-lstdc++//g' "$makefile"
+          done < <(command find "$BUILD" -type f -name Makefile -print0)
 
-          mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
-          LIB=$(find . -name "libngspice.so*" -path "*/.libs/*" | head -n 1)
-          cp -L "$LIB" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so"
+          # In cross builds the generated cmpp Makefile wants to build the
+          # target-architecture cmpp (which cannot run on the runner) in
+          # addition to the host build/cmpp. Keep only the host one.
+          sed -i 's/^noinst_PROGRAMS = cmpp.*/noinst_PROGRAMS =/' \
+            "$BUILD/src/xspice/cmpp/Makefile"
+          grep -Eq '^noinst_PROGRAMS =[[:space:]]*$' \
+            "$BUILD/src/xspice/cmpp/Makefile"
+          make -C "$BUILD/src/xspice/cmpp" build/cmpp -j"$(nproc)"
+          test -x "$BUILD/src/xspice/cmpp/build/cmpp"
 
-          "$NDK_BIN/llvm-nm" -D "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so" | grep -q "ngSpice_Init"
+          # Build libngspice.so. The generated Makefiles reference the host
+          # cmpp at $(top_builddir)/src/xspice/cmpp/build/cmpp.
+          make -C "$BUILD" -j"$(nproc)"
+
+          NGSO="$BUILD/src/.libs/libngspice.so"
+          if [ ! -f "$NGSO" ]; then
+            NGSO="$(command find "$BUILD/src/.libs" -maxdepth 1 -type f -name 'libngspice.so*' -print -quit)"
+          fi
+          test -f "$NGSO"
+
+          DEST="$ROOT/android/app/src/main/jniLibs/arm64-v8a/libngspice.so"
+          mkdir -p "$(dirname "$DEST")"
+          cp -L "$NGSO" "$DEST"
+
+          # libtool names the SONAME libngspice.so.0. If left unchanged, the
+          # app records NEEDED libngspice.so.0, while the APK only contains
+          # libngspice.so, so the library would fail to load on device.
+          if ! command -v patchelf >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq patchelf
+          fi
+          patchelf --set-soname libngspice.so "$DEST"
+          "$STRIP" --strip-unneeded "$DEST"
+
+          # Hard requirements from the app integration.
+          "$NM" -D --defined-only "$DEST" | grep -E '[[:space:]]ngSpice_Init$' >/dev/null
+          "$READELF" -d "$DEST" | grep -F '[libngspice.so]' | grep -F 'SONAME' >/dev/null
+          if "$READELF" -d "$DEST" | grep -F 'libstdc++' >/dev/null; then
+            echo "ERROR: libngspice.so still depends on libstdc++" >&2
+            exit 1
+          fi
+
+          echo "-- libngspice.so ready --"
+          "$READELF" -d "$DEST" | grep -E 'SONAME|NEEDED' || true
+          "$NM" -D --defined-only "$DEST" | grep ' ngSpice_Init$'
 
       - name: Build APK
-        run: bash scripts/build-apk.sh
+        run: |
+          set -euo pipefail
+          bash scripts/build-apk.sh
+          APK="$(command find dist -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$APK"
+          unzip -l "$APK" | grep -F 'lib/arm64-v8a/libngspice.so' >/dev/null
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: circuitlab-apk
           path: dist/*.apk
+          if-no-files-found: error
