@@ -40,9 +40,23 @@ jobs:
           "$AR" rcs "$GITHUB_WORKSPACE/fake-pthread/libpthread.a"
 
           cd "$GITHUB_WORKSPACE/third_party/ngspice-47"
+
+          # --- 关键步骤：在主机上编译 cmpp ---
+          echo "-- 宿主环境编译 cmpp --"
+          # 使用主机上的 gcc 而不是 NDK 的 clang 来编译这个工具
+          (cd src/xspice/cmpp && make CC=gcc -j$(nproc))
+          # 验证 cmpp 是否生成且可以运行
+          ls -la src/xspice/cmpp/cmpp
+          ./src/xspice/cmpp/cmpp --help > /dev/null 2>&1 || true
+
           rm -rf build-android
           mkdir -p build-android
           cd build-android
+
+          # 将编译好的 cmpp 复制到构建目录，并修改时间戳防止被重新编译
+          mkdir -p src/xspice/cmpp
+          cp -f ../src/xspice/cmpp/cmpp src/xspice/cmpp/cmpp
+          touch -d "next hour" src/xspice/cmpp/*
 
           ../configure \
             --build=x86_64-pc-linux-gnu \
