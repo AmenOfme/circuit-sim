@@ -1,19 +1,35 @@
 name: Build CircuitLab APK
+
 on: [push, workflow_dispatch]
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      # 新增：安装 Android NDK，用于交叉编译 ngspice
+      - name: Set up Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29 # 项目说明中提到的版本
+
       - name: Fetch deps
         run: bash scripts/fetch-deps.sh
+
+      # 新增：编译 libngspice.so
+      - name: Build ngspice for Android
+        run: bash scripts/build-ngspice-android.sh
+
       - name: Build APK
         run: bash scripts/build-apk.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: circuitlab-apk
