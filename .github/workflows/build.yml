@@ -1,0 +1,20 @@
+name: Build CircuitLab APK
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Fetch deps
+        run: bash scripts/fetch-deps.sh
+      - name: Build APK
+        run: bash scripts/build-apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: circuitlab-apk
+          path: dist/*.apk
