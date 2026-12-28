@@ -22,35 +22,54 @@ jobs:
       - name: Fetch deps
         run: bash scripts/fetch-deps.sh
 
-      - name: Build ngspice for Android (manual)
+      - name: Build ngspice for Android
         run: |
           set -e
-          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
+          NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           TARGET="aarch64-linux-android26"
-          
+
           export CC="$NDK_BIN/${TARGET}-clang"
           export CXX="$NDK_BIN/${TARGET}-clang++"
           export AR="$NDK_BIN/llvm-ar"
           export RANLIB="$NDK_BIN/llvm-ranlib"
           export STRIP="$NDK_BIN/llvm-strip"
-          
+          export SYSROOT="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+
+          # Android NDK 没有独立 libpthread，做一个空静态库满足 -lpthread 检测
+          mkdir -p "$GITHUB_WORKSPACE/fake-pthread"
+          "$AR" rcs "$GITHUB_WORKSPACE/fake-pthread/libpthread.a"
+
           cd "$GITHUB_WORKSPACE/third_party/ngspice-47"
-          ./autogen.sh 2>/dev/null || true
-          
+          rm -rf build-android
           mkdir -p build-android
           cd build-android
-          
+
           ../configure \
-            --with-ngshared \
+            --build=x86_64-pc-linux-gnu \
             --host=aarch64-linux-android \
+            --with-ngshared \
             --disable-xspice \
+            --disable-openmp \
+            --disable-osdi \
             --without-x \
-            --disable-debug
-            
+            --disable-debug \
+            CC="$CC" \
+            CFLAGS="-O2 -fPIC -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H -pthread" \
+            CPPFLAGS="-I$SYSROOT/usr/include -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H" \
+            LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" \
+            ac_cv_lib_pthread_pthread_create=yes \
+            ac_cv_func_pthread_create=yes \
+            ac_cv_header_pthread_h=yes
+
           make -j$(nproc)
-          
+
           mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
-          cp src/.libs/libngspice.so "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/"
+          LIB=$(find . -name "libngspice.so*" -path "*/.libs/*" | head -n 1)
+          cp -L "$LIB" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so"
+
+          # 确认符号确实导出
+          "$NDK_BIN/llvm-nm" -D "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so" | grep -q "ngSpice_Init"
 
       - name: Build APK
         run: bash scripts/build-apk.sh
