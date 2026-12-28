@@ -1,15 +1,12 @@
 name: Build CircuitLab APK
 
-on:
-  push:
-  workflow_dispatch:
+on: [push, workflow_dispatch]
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -22,7 +19,7 @@ jobs:
         with:
           ndk-version: r29
 
-      - name: Fetch dependencies
+      - name: Fetch deps
         run: bash scripts/fetch-deps.sh
 
       - name: Build ngspice for Android
@@ -32,8 +29,9 @@ jobs:
           NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           TARGET="aarch64-linux-android26"
 
-          # 1. 宿主机原生编译 cmpp
           cd "$GITHUB_WORKSPACE/third_party/ngspice-47"
+
+          # 1. 宿主机原生编译 cmpp
           rm -rf build-native
           mkdir -p build-native
           cd build-native
@@ -41,7 +39,33 @@ jobs:
           make -C src/xspice/cmpp -j$(nproc)
           cd ..
 
-          # 2. 配置 Android 交叉编译环境
+          # 2. 核心修复：修补 icarus_shim.c，移除 pthread_once 调用
+          echo "-- Patching icarus_shim.c to avoid pthread_once NDK conflict --"
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("src/xspice/verilog/icarus_shim.c")
+          text = p.read_text()
+          if "pthread_once" in text:
+              # 用简单直接调用替换 pthread_once 逻辑
+              text = text.replace("pthread_once(&", "/* patched */ (")
+              # 修正可能产生的多余参数，直接改为调用初始化函数
+              lines = []
+              for line in text.splitlines():
+                  if "/* patched */ (" in line:
+                      # 简单 heuristic：提取初始化函数名并直接调用
+                      import re
+                      m = re.search(r'/\* patched \*/ \(([^,]+),\s*([^)]+)\)', line)
+                      if m:
+                          line = m.group(2).strip() + "();"
+                  lines.append(line)
+              text = "\n".join(lines)
+              p.write_text(text)
+              print("PATCHED icarus_shim.c")
+          else:
+              print("No pthread_once found, skip patch")
+          PY
+
+          # 3. Android 交叉编译环境
           export CC="$NDK_BIN/${TARGET}-clang"
           export CXX="$NDK_BIN/${TARGET}-clang++"
           export AR="$NDK_BIN/llvm-ar"
@@ -71,25 +95,27 @@ jobs:
             LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" \
             ac_cv_lib_pthread_pthread_create=yes \
             ac_cv_func_pthread_create=yes \
-            ac_cv_header_pthread_h=yes
+            ac_cv_header_pthread_h=yes \
+            ac_cv_func_pthread_once=no
 
-          # 3. 用宿主机 cmpp 覆盖
+          # 4. 用宿主机编译好的 cmpp 覆盖
           make -C src/xspice/cmpp LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" -j$(nproc) || true
           cp -f ../build-native/src/xspice/cmpp/cmpp src/xspice/cmpp/cmpp
           touch -d "next hour" src/xspice/cmpp/cmpp
 
-          # 4. 编译并检查符号
+          # 5. 编译 libngspice.so
           make -j$(nproc)
+
           mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
           LIB=$(find . -name "libngspice.so*" -path "*/.libs/*" | head -n 1)
           cp -L "$LIB" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so"
+
           "$NDK_BIN/llvm-nm" -D "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so" | grep -q "ngSpice_Init"
 
       - name: Build APK
         run: bash scripts/build-apk.sh
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: circuitlab-apk
           path: dist/*.apk
