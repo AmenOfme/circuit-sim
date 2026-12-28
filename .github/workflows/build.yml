@@ -14,18 +14,19 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # 新增：安装 Android NDK，用于交叉编译 ngspice
       - name: Set up Android NDK
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: r29 # 项目说明中提到的版本
+          ndk-version: r29
 
       - name: Fetch deps
         run: bash scripts/fetch-deps.sh
 
-      # 新增：编译 libngspice.so
       - name: Build ngspice for Android
         run: bash scripts/build-ngspice-android.sh
+        env:
+          CFLAGS: "-fvisibility=default"
+          CXXFLAGS: "-fvisibility=default"
 
       - name: Build APK
         run: bash scripts/build-apk.sh
