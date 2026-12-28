@@ -23,10 +23,9 @@ jobs:
         run: bash scripts/fetch-deps.sh
 
       - name: Build ngspice for Android
-        run: bash scripts/build-ngspice-android.sh
-        env:
-          CFLAGS: "-fvisibility=default"
-          CXXFLAGS: "-fvisibility=default"
+        run: |
+          sed -i 's/CFLAGS="/CFLAGS="-fvisibility=default /' scripts/build-ngspice-android.sh
+          bash scripts/build-ngspice-android.sh
 
       - name: Build APK
         run: bash scripts/build-apk.sh
