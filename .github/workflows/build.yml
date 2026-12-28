@@ -29,6 +29,25 @@ jobs:
           NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           TARGET="aarch64-linux-android26"
 
+          # --- 1. 先用宿主机 gcc 原生编译 cmpp ---
+          cd "$GITHUB_WORKSPACE/third_party/ngspice-47"
+          echo "-- 宿主机原生编译 cmpp (使用 gcc) --"
+          rm -rf build-native
+          mkdir -p build-native
+          cd build-native
+          # 关键：强制使用系统 gcc，不要用 NDK 的 clang
+          CC=gcc CXX=g++ ../configure \
+            --enable-xspice \
+            --disable-debug \
+            --without-x \
+            --with-readline=no
+          make -C src/xspice/cmpp -j$(nproc)
+          # 确认 cmpp 是 x86_64 可执行文件且能运行
+          file src/xspice/cmpp/cmpp
+          ./src/xspice/cmpp/cmpp --help > /dev/null 2>&1 || true
+          cd ..
+
+          # --- 2. 再配置 Android 交叉编译 ---
           export CC="$NDK_BIN/${TARGET}-clang"
           export CXX="$NDK_BIN/${TARGET}-clang++"
           export AR="$NDK_BIN/llvm-ar"
@@ -39,18 +58,6 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/fake-pthread"
           "$AR" rcs "$GITHUB_WORKSPACE/fake-pthread/libpthread.a"
 
-          cd "$GITHUB_WORKSPACE/third_party/ngspice-47"
-
-          # --- 关键：先在宿主机原生编译 cmpp ---
-          echo "-- 宿主机原生编译 cmpp --"
-          rm -rf build-native
-          mkdir -p build-native
-          cd build-native
-          ../configure --enable-xspice --disable-debug --without-x --with-readline=no
-          make -C src/xspice/cmpp -j$(nproc)
-          cd ..
-
-          # --- 现在开始 Android 交叉编译 ---
           rm -rf build-android
           mkdir -p build-android
           cd build-android
@@ -72,10 +79,14 @@ jobs:
             ac_cv_func_pthread_create=yes \
             ac_cv_header_pthread_h=yes
 
-          # 用宿主机编译好的 cmpp 覆盖交叉编译目录中的占位，并更新时间戳防止被重编
+          # --- 3. 用宿主机编译好的 cmpp 覆盖交叉编译目录中的 cmpp ---
+          # 先临时构建 cmpp 的目标文件（只是为了生成 Makefile 结构），
+          # 然后替换成原生二进制并更新时戳，防止被重新编译
+          make -C src/xspice/cmpp LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" -j$(nproc) || true
           cp -f ../build-native/src/xspice/cmpp/cmpp src/xspice/cmpp/cmpp
-          touch -d "next hour" src/xspice/cmpp/*
+          touch -d "next hour" src/xspice/cmpp/cmpp
 
+          # --- 4. 继续完整构建 ---
           make -j$(nproc)
 
           mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
