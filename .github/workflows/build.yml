@@ -1,104 +1,74 @@
-name: Build CircuitLab APK
+- name: Build ngspice for Android
+  run: |
+    set -e
+    NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
+    NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    TARGET="aarch64-linux-android26"
 
-on: [push, workflow_dispatch]
+    # --- 1. 宿主机原生编译 cmpp ---
+    cd "$GITHUB_WORKSPACE/third_party/ngspice-47"
+    echo "-- 宿主机原生编译 cmpp (使用 gcc) --"
+    rm -rf build-native
+    mkdir -p build-native
+    cd build-native
+    CC=gcc CXX=g++ ../configure \
+      --enable-xspice \
+      --disable-debug \
+      --without-x \
+      --with-readline=no
+    make -C src/xspice/cmpp -j$(nproc)
+    cd ..
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+    # --- 2. 修补 icarus_shim.c 以规避 pthread_once 冲突 ---
+    echo "-- 修补 icarus_shim.c --"
+    # 将 pthread_once_t 和 pthread_once 替换为自定义桩函数，绕过 NDK 头文件冲突
+    sed -i 's/static pthread_once_t.*=.*PTHREAD_ONCE_INIT;/static int _icarus_shim_once = 0;/' src/xspice/verilog/icarus_shim.c
+    sed -i 's/pthread_once(&.*_once,.*)/if (_icarus_shim_once == 0) { _icarus_shim_once = 1; }/' src/xspice/verilog/icarus_shim.c
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
+    # --- 3. 配置 Android 交叉编译 ---
+    export CC="$NDK_BIN/${TARGET}-clang"
+    export CXX="$NDK_BIN/${TARGET}-clang++"
+    export AR="$NDK_BIN/llvm-ar"
+    export RANLIB="$NDK_BIN/llvm-ranlib"
+    export STRIP="$NDK_BIN/llvm-strip"
+    export SYSROOT="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 
-      - name: Set up Android NDK
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r29
+    mkdir -p "$GITHUB_WORKSPACE/fake-pthread"
+    "$AR" rcs "$GITHUB_WORKSPACE/fake-pthread/libpthread.a"
 
-      - name: Fetch deps
-        run: bash scripts/fetch-deps.sh
+    rm -rf build-android
+    mkdir -p build-android
+    cd build-android
 
-      - name: Build ngspice for Android
-        run: |
-          set -e
-          NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
-          NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          TARGET="aarch64-linux-android26"
+    ../configure \
+      --build=x86_64-pc-linux-gnu \
+      --host=aarch64-linux-android \
+      --with-ngshared \
+      --enable-xspice \
+      --disable-openmp \
+      --disable-osdi \
+      --without-x \
+      --disable-debug \
+      CC="$CC" \
+      CFLAGS="-O2 -fPIC -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H -pthread" \
+      CPPFLAGS="-I$SYSROOT/usr/include -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H" \
+      LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" \
+      ac_cv_lib_pthread_pthread_create=yes \
+      ac_cv_func_pthread_create=yes \
+      ac_cv_header_pthread_h=yes \
+      ac_cv_func_pthread_once=no \
+      ac_cv_header_pthread_h=yes
 
-          # --- 1. 先用宿主机 gcc 原生编译 cmpp ---
-          cd "$GITHUB_WORKSPACE/third_party/ngspice-47"
-          echo "-- 宿主机原生编译 cmpp (使用 gcc) --"
-          rm -rf build-native
-          mkdir -p build-native
-          cd build-native
-          # 关键：强制使用系统 gcc，不要用 NDK 的 clang
-          CC=gcc CXX=g++ ../configure \
-            --enable-xspice \
-            --disable-debug \
-            --without-x \
-            --with-readline=no
-          make -C src/xspice/cmpp -j$(nproc)
-          # 确认 cmpp 是 x86_64 可执行文件且能运行
-          file src/xspice/cmpp/cmpp
-          ./src/xspice/cmpp/cmpp --help > /dev/null 2>&1 || true
-          cd ..
+    # --- 4. 用宿主机编译好的 cmpp 覆盖 ---
+    make -C src/xspice/cmpp LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" -j$(nproc) || true
+    cp -f ../build-native/src/xspice/cmpp/cmpp src/xspice/cmpp/cmpp
+    touch -d "next hour" src/xspice/cmpp/cmpp
 
-          # --- 2. 再配置 Android 交叉编译 ---
-          export CC="$NDK_BIN/${TARGET}-clang"
-          export CXX="$NDK_BIN/${TARGET}-clang++"
-          export AR="$NDK_BIN/llvm-ar"
-          export RANLIB="$NDK_BIN/llvm-ranlib"
-          export STRIP="$NDK_BIN/llvm-strip"
-          export SYSROOT="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+    # --- 5. 继续完整构建 ---
+    make -j$(nproc)
 
-          mkdir -p "$GITHUB_WORKSPACE/fake-pthread"
-          "$AR" rcs "$GITHUB_WORKSPACE/fake-pthread/libpthread.a"
+    mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+    LIB=$(find . -name "libngspice.so*" -path "*/.libs/*" | head -n 1)
+    cp -L "$LIB" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so"
 
-          rm -rf build-android
-          mkdir -p build-android
-          cd build-android
-
-          ../configure \
-            --build=x86_64-pc-linux-gnu \
-            --host=aarch64-linux-android \
-            --with-ngshared \
-            --enable-xspice \
-            --disable-openmp \
-            --disable-osdi \
-            --without-x \
-            --disable-debug \
-            CC="$CC" \
-            CFLAGS="-O2 -fPIC -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H -pthread" \
-            CPPFLAGS="-I$SYSROOT/usr/include -D__linux__ -D_GNU_SOURCE -DHAVE_LIBPTHREAD -DHAVE_PTHREAD_H" \
-            LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" \
-            ac_cv_lib_pthread_pthread_create=yes \
-            ac_cv_func_pthread_create=yes \
-            ac_cv_header_pthread_h=yes
-
-          # --- 3. 用宿主机编译好的 cmpp 覆盖交叉编译目录中的 cmpp ---
-          # 先临时构建 cmpp 的目标文件（只是为了生成 Makefile 结构），
-          # 然后替换成原生二进制并更新时戳，防止被重新编译
-          make -C src/xspice/cmpp LDFLAGS="-L$GITHUB_WORKSPACE/fake-pthread" -j$(nproc) || true
-          cp -f ../build-native/src/xspice/cmpp/cmpp src/xspice/cmpp/cmpp
-          touch -d "next hour" src/xspice/cmpp/cmpp
-
-          # --- 4. 继续完整构建 ---
-          make -j$(nproc)
-
-          mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
-          LIB=$(find . -name "libngspice.so*" -path "*/.libs/*" | head -n 1)
-          cp -L "$LIB" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so"
-
-          "$NDK_BIN/llvm-nm" -D "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so" | grep -q "ngSpice_Init"
-
-      - name: Build APK
-        run: bash scripts/build-apk.sh
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: circuitlab-apk
-          path: dist/*.apk
+    "$NDK_BIN/llvm-nm" -D "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so" | grep -q "ngSpice_Init"
