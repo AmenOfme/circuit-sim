@@ -24,7 +24,7 @@ jobs:
 
       - name: Build ngspice for Android
         run: |
-          sed -i 's/CFLAGS="/CFLAGS="-fvisibility=default /' scripts/build-ngspice-android.sh
+          sed -i 's|\.\./configure |../configure --with-ngshared |' scripts/build-ngspice-android.sh
           bash scripts/build-ngspice-android.sh
 
       - name: Build APK
