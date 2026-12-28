@@ -36,7 +36,6 @@ jobs:
           export STRIP="$NDK_BIN/llvm-strip"
           export SYSROOT="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 
-          # Android NDK 没有独立 libpthread，做一个空静态库满足 -lpthread 检测
           mkdir -p "$GITHUB_WORKSPACE/fake-pthread"
           "$AR" rcs "$GITHUB_WORKSPACE/fake-pthread/libpthread.a"
 
@@ -49,7 +48,7 @@ jobs:
             --build=x86_64-pc-linux-gnu \
             --host=aarch64-linux-android \
             --with-ngshared \
-            --disable-xspice \
+            --enable-xspice \
             --disable-openmp \
             --disable-osdi \
             --without-x \
@@ -68,7 +67,6 @@ jobs:
           LIB=$(find . -name "libngspice.so*" -path "*/.libs/*" | head -n 1)
           cp -L "$LIB" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so"
 
-          # 确认符号确实导出
           "$NDK_BIN/llvm-nm" -D "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a/libngspice.so" | grep -q "ngSpice_Init"
 
       - name: Build APK
